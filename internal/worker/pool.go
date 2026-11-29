@@ -50,14 +50,30 @@ func (p *Pool) work(ctx context.Context, results chan<- job.Result) {
 			return
 		}
 
+		r := store.Record{
+			ID:     j.ID,
+			Type:   j.Type,
+			Status: job.StatusRunning,
+		}
+		if p.Store != nil {
+			p.Store.Put(r)
+		}
+
 		res := p.Executor.Execute(ctx, j)
+		if p.Store != nil {
+			r.Status = job.StatusSucceeded
+			if res.Err != nil {
+				r.Status = job.StatusFailed
+				r.Error = res.Err.Error()
+			}
+			r.Attempts = res.Attempts
+			p.Store.Put(r)
+		}
+
 		select {
 		case results <- res:
 		case <-ctx.Done():
 			return
 		}
 	}
-	// TODO(step 5): if p.Store is set, Put a StatusRunning record before
-	// executing, and afterwards a StatusSucceeded or StatusFailed record.
-	// Fill in Type, Attempts and Error from the job and the Result.
 }
