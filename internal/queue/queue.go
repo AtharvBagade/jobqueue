@@ -51,7 +51,6 @@ func NewMemory(capacity int) *Memory {
 	return &Memory{
 		jobs: jobs,
 		done: done,
-		once: sync.Once{},
 	}
 }
 
