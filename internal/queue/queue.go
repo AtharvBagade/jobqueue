@@ -38,42 +38,70 @@ var _ Queue = (*Memory)(nil)
 // runs. Instead, keep a second channel, done, that Close closes. A closed
 // channel can be received from any number of times, which makes it a
 // broadcast signal that every waiting goroutine sees at once.
+//
+// Admission is synchronised with Close via mu: the closed flag and a
+// non-blocking send are checked under the same lock Close uses to set
+// closed. That way a job is never accepted after Close returns. When the
+// queue is full, Enqueue releases mu and waits on done, ctx, or space
+// (signalled by Dequeue) rather than blocking on a send while holding the
+// lock — so Close can still wake a blocked Enqueue.
 type Memory struct {
-	jobs chan job.Job
-	done chan struct{}
-	once sync.Once
+	jobs  chan job.Job
+	done  chan struct{}
+	space chan struct{}
+
+	mu     sync.Mutex
+	closed bool
+	once   sync.Once
 }
 
 // NewMemory returns an empty queue that holds up to capacity jobs.
 func NewMemory(capacity int) *Memory {
-	jobs := make(chan job.Job, capacity)
-	done := make(chan struct{})
 	return &Memory{
-		jobs: jobs,
-		done: done,
+		jobs:  make(chan job.Job, capacity),
+		done:  make(chan struct{}),
+		space: make(chan struct{}, 1),
+	}
+}
+
+func (q *Memory) signalSpace() {
+	select {
+	case q.space <- struct{}{}:
+	default:
 	}
 }
 
 func (q *Memory) Enqueue(ctx context.Context, j job.Job) error {
-	select {
-	case <-q.done:
-		return ErrClosed
-	default:
-	}
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return ErrClosed
+		}
+		select {
+		case q.jobs <- j:
+			q.mu.Unlock()
+			return nil
+		default:
+			q.mu.Unlock()
+		}
 
-	select {
-	case q.jobs <- j:
-		return nil
-	case <-q.done:
-		return ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
+		// Full: wait without mu so Close can proceed and wake us via done.
+		select {
+		case <-q.done:
+			return ErrClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-q.space:
+			// A slot may be free; retry the locked non-blocking send.
+		}
 	}
 }
 
 func (q *Memory) Dequeue(ctx context.Context) (job.Job, error) {
 	select {
 	case j := <-q.jobs:
+		q.signalSpace()
 		return j, nil
 	case <-q.done:
 		return q.drain()
@@ -84,6 +112,9 @@ func (q *Memory) Dequeue(ctx context.Context) (job.Job, error) {
 
 func (q *Memory) Close() {
 	q.once.Do(func() {
+		q.mu.Lock()
+		q.closed = true
+		q.mu.Unlock()
 		close(q.done)
 	})
 }
@@ -91,6 +122,7 @@ func (q *Memory) Close() {
 func (q *Memory) drain() (job.Job, error) {
 	select {
 	case j := <-q.jobs:
+		q.signalSpace()
 		return j, nil
 	default:
 		return job.Job{}, ErrClosed
