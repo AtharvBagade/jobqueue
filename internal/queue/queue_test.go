@@ -5,6 +5,7 @@ package queue_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -158,5 +159,86 @@ func TestStep3_ConcurrentProducersAndConsumers(t *testing.T) {
 	}
 	if total != producers*perProducer {
 		t.Errorf("dequeued %d jobs, want %d", total, producers*perProducer)
+	}
+}
+
+func TestStep3_CloseWakesWaitingEnqueue(t *testing.T) {
+	q := queue.NewMemory(1)
+	ctx := context.Background()
+	if err := q.Enqueue(ctx, job.Job{ID: "fill"}); err != nil {
+		t.Fatalf("fill: %v", err)
+	}
+	errc := make(chan error, 1)
+	go func() {
+		errc <- q.Enqueue(ctx, job.Job{ID: "blocked"})
+	}()
+	time.Sleep(20 * time.Millisecond)
+	q.Close()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, queue.ErrClosed) {
+			t.Errorf("err = %v, want ErrClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Enqueue still blocked 1s after Close")
+	}
+}
+
+// Enqueue and Close must not race such that a job is accepted after Close
+// with no way for Dequeue to observe it.
+func TestStep3_EnqueueCloseRace(t *testing.T) {
+	const rounds, producers = 200, 32
+	ctx := context.Background()
+
+	for round := range rounds {
+		q := queue.NewMemory(8)
+
+		var (
+			wg       sync.WaitGroup
+			accepted sync.Mutex
+			ids      []string
+		)
+		wg.Add(producers + 1)
+		for n := range producers {
+			id := fmt.Sprintf("%d-%d", round, n)
+			go func(id string) {
+				defer wg.Done()
+				err := q.Enqueue(ctx, job.Job{ID: id})
+				if err == nil {
+					accepted.Lock()
+					ids = append(ids, id)
+					accepted.Unlock()
+					return
+				}
+				if !errors.Is(err, queue.ErrClosed) {
+					t.Errorf("Enqueue: unexpected error %v", err)
+				}
+			}(id)
+		}
+		go func() {
+			defer wg.Done()
+			q.Close()
+		}()
+		wg.Wait()
+
+		got := make(map[string]struct{}, len(ids))
+		for {
+			j, err := q.Dequeue(ctx)
+			if errors.Is(err, queue.ErrClosed) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Dequeue: %v", err)
+			}
+			got[j.ID] = struct{}{}
+		}
+		if len(got) != len(ids) {
+			t.Fatalf("round %d: dequeued %d jobs, accepted %d", round, len(got), len(ids))
+		}
+		for _, id := range ids {
+			if _, ok := got[id]; !ok {
+				t.Fatalf("round %d: accepted job %q was not available to Dequeue", round, id)
+			}
+		}
 	}
 }
